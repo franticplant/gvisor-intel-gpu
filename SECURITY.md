@@ -13,3 +13,4 @@ version gets fixes. A build contains gVisor as of the commit in `UPSTREAM` and d
 rebuild when gVisor publishes a security fix.
 
 What is and is not defended against is in the [threat model](docs/security/0001-threat-model.md).
+Every restriction, and the known weak spots, are in the [hardening reference](docs/security/0002-hardening.md).

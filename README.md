@@ -57,7 +57,8 @@ Linux, so a hijacked Sentry cannot send others either. The proxy is **off by def
 - **Using up GPU memory.** The proxy sets no limit of its own.
 - **Leftovers in GPU memory.** Clearing it between jobs is the driver's task, and is not tested here.
 
-More in the [threat model](docs/security/0001-threat-model.md).
+More in the [threat model](docs/security/0001-threat-model.md). The
+**[hardening reference](docs/security/0002-hardening.md)** lists every restriction with its reason and its test.
 
 ## Speed
 
