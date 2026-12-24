@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Builds runsc and its helper programs into dist/, offline and static.
+#
+#   scripts/build                 the binaries
+#   scripts/build --reproducible  builds twice, in different folders and without
+#                                 a build cache, and compares the results
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+reproducible=
+case ${1:-} in
+'') ;;
+--reproducible) reproducible=1 ;;
+*) echo "usage: $0 [--reproducible]" >&2; exit 2 ;;
+esac
+"$repo/scripts/assemble"
+commit=$(sed -n 's/^commit=//p' "$repo/UPSTREAM")
+version="gvisor-${commit:0:12}+intel-gpu-$(git -C "$repo" describe --always --dirty 2>/dev/null || echo unknown)"
+
+# $1: output folder, $2: where the tree is copied to before building
+build() {
+	mkdir -p "$1"
+	# shellcheck disable=SC2016 # expands in the container
+	"$repo/scripts/run" -v "$1:/out:z" -e VERSION="$version" -e TREE="$2" "${@:3}" -- bash -euc '
+		cp -r /work/gvisor "$TREE" && cd "$TREE"
+		mkdir -p /out/gvisor-bin
+		export CGO_ENABLED=0
+		ldflags="-s -w -buildid= -X gvisor.dev/gvisor/runsc/version.version=$VERSION"
+		go build -trimpath -buildvcs=false -ldflags "$ldflags" -o /out/runsc ./runsc
+		go build -trimpath -buildvcs=false -ldflags "$ldflags" -o /out/gvisor-bin/gvisor_sentry ./runsc/cmd/sentry
+		c="gcc -static -nostdlib -ffreestanding -Os -fno-stack-protector -fno-asynchronous-unwind-tables -fno-pie -no-pie -fcf-protection=none -Wl,--build-id=none"
+		$c -o /out/gvisor-bin/gvisor-sentry-prewarmer runsc/prewarmer/prewarmer.c
+		$c -o /out/gvisor-bin/gvisor-proc-umounter runsc/procumounter/procumounter.c
+		$c -o /out/gvisor-bin/runsc-fd-parking runsc/fdparking/fdparking.c
+	'
+}
+
+rm -rf "$repo/dist"
+build "$repo/dist" /tmp/a
+if [[ -n $reproducible ]]; then
+	second=$(mktemp -d)
+	trap 'rm -rf "$second"' EXIT
+	build "$second" /tmp/another-folder -e GOCACHE=/tmp/cache
+	diff -r "$repo/dist" "$second"
+	echo "reproducible: two builds are identical"
+fi
+(cd "$repo/dist" && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum | tee SHA256SUMS)

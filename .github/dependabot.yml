@@ -1,0 +1,29 @@
+# Keeps the pinned action SHAs and the build image's base moving. Each update is
+# a pull request that merges itself once CI passes (dependabot-auto-merge.yml, nightly).
+# This code guards a kernel driver, so a new version waits a week
+# first: most malicious releases are found and pulled within days.
+#
+# gVisor itself is not covered: UPSTREAM moves by hand (scripts/update).
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ".github:"
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: "docker"
+    directory: "/build"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "build:"
+    ignore: # moving to the next Go is a decision, not an update
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

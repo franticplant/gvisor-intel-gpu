@@ -1,0 +1,5 @@
+#!/bin/sh
+# Prints the build image's name; the tag hashes what the image is built from.
+#   image-tag REPO
+set -eu
+echo "localhost/gvisor-intel-gpu-build:$(sha256sum < "$1/build/Containerfile" | cut -c1-16)"

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Checks that the constants the Go structs are tested against are what a C
+# compiler gets from the kernel's headers in uapi/.
+#   scripts/check-abi        check
+#   scripts/check-abi --fix  regenerate the file
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+file=src/pkg/sentry/devices/xeproxy/abi_c_test.go
+new=$(mktemp)
+trap 'rm -f "$new"' EXIT
+{
+	sed '/^$/q' "$repo/$file" # licence
+	"$repo/scripts/run" sh -ec 'gcc -Wall -Werror -D__user= -o /tmp/gen uapi/gen.c && /tmp/gen | gofmt'
+} >"$new"
+if [[ ${1:-} == --fix ]]; then cat "$new" >"$repo/$file"; fi
+diff -u "$repo/$file" "$new"
+echo "Go structs are tested against the kernel's headers"

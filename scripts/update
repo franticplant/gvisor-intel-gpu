@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Moves UPSTREAM to the newest commit of gVisor's branch for Go builds, then
+# assembles, builds and tests it. Review the result before committing.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+repository=$(sed -n 's/^repository=//p' "$repo/UPSTREAM")
+branch=$(sed -n 's/^branch=//p' "$repo/UPSTREAM")
+commit=$(git ls-remote --exit-code "$repository" "refs/heads/$branch" | cut -f1)
+[[ $commit =~ ^[0-9a-f]{40}$ ]]
+sed -i "s/^commit=.*/commit=$commit/" "$repo/UPSTREAM"
+"$repo/scripts/build"
+"$repo/scripts/lint"
+"$repo/scripts/test"
+echo "UPSTREAM is now $commit"

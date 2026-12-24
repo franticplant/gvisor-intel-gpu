@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Puts the tree that gets built into .work/gvisor: gVisor at the commit in
+# UPSTREAM, plus patches/ (changes to gVisor's files), plus src/ (our files).
+# The only step that downloads code: gVisor by commit hash, and its Go modules,
+# which Go checks against the hashes in gVisor's go.sum.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+tree=$repo/.work/gvisor
+repository=$(sed -n 's/^repository=//p' "$repo/UPSTREAM")
+commit=$(sed -n 's/^commit=//p' "$repo/UPSTREAM")
+
+mkdir -p "$tree"
+if [[ $(git -C "$tree" rev-parse --show-toplevel) != "$tree" ]]; then git init -q "$tree"; fi
+if ! git -C "$tree" cat-file -e "$commit^{commit}" 2>/dev/null; then
+	git -C "$tree" fetch -q --depth 1 "$repository" "$commit"
+fi
+git -C "$tree" -c advice.detachedHead=false checkout -qf "$commit"
+git -C "$tree" clean -qfdx
+
+# Nothing in src/ may replace a file of gVisor's; such changes belong in patches/.
+while IFS= read -r file; do
+	[[ ! -e $tree/$file ]] || { echo "src/$file exists in gVisor" >&2; exit 1; }
+done < <(cd "$repo/src" && find . -type f -printf '%P\n')
+git -C "$tree" apply --whitespace=error-all "$repo"/patches/*.patch
+cp -r "$repo/src/." "$tree/"
+
+if [[ ! -e $repo/.work/cache/modules-$commit ]]; then
+	NETWORK=bridge "$repo/scripts/run" -w /work/gvisor -- go mod download
+	touch "$repo/.work/cache/modules-$commit"
+fi
+echo "assembled .work/gvisor from $repository at $commit"

@@ -1,0 +1,52 @@
+# Every push and pull request: static checks, a reproducible build and all test
+# suites, in the same container a laptop uses (build/Containerfile). No Intel GPU
+# is involved; a pretend driver stands in for it.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      MEMORY: 14g
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Assemble gVisor with the patch
+        run: scripts/assemble
+      - name: Lint
+        run: scripts/lint
+      - name: Test
+        run: scripts/test unit race abi bugs
+      - name: Build twice and compare
+        run: scripts/build --reproducible
+
+      # The runner has no microVM runtime. It is itself a throwaway machine, so
+      # this suite runs in a rootful privileged container instead.
+      - name: Test in a real sandbox
+        env:
+          SANDBOX: privileged
+        run: |
+          podman save "$(scripts/lib/image-tag .)" | sudo podman load
+          scripts/test sandbox
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runsc-${{ github.sha }}
+          path: dist/
+          retention-days: 14

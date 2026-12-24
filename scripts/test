@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Runs the test suites offline. No Intel GPU is needed: a pretend driver checks
+# what the proxy sends (src/pkg/sentry/devices/xeproxy/driver_test.go).
+#
+#   scripts/assemble && scripts/test
+#   scripts/test unit bugs     only these suites
+#
+# Suites:
+#   unit     the proxy's own tests, with 200,000 random commands
+#   race     the same under Go's race detector
+#   abi      Go structs against the kernel's headers
+#   bugs     every bug found so far, put back: its test must notice
+#   sandbox  the built runsc starts a sandbox, and has the proxy off by default;
+#            needs scripts/build
+#
+# sandbox needs a kernel where root may create namespaces. Locally that is a
+# microVM (podman's krun runtime). SANDBOX=privileged uses a rootful privileged
+# container instead; only for a throwaway machine such as a CI runner.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+suites=("$@")
+[[ $# -gt 0 ]] || suites=(unit race abi bugs sandbox)
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+
+suite() {
+	case $1 in
+	unit) "$repo/scripts/run" -w /work/gvisor -- go test -count=1 ./pkg/sentry/devices/xeproxy/... ;;
+	race) "$repo/scripts/run" -w /work/gvisor -- go test -count=1 -race -short ./pkg/sentry/devices/xeproxy/... ;;
+	abi) "$repo/scripts/check-abi" ;;
+	bugs) "$repo/scripts/check-bugs" ;;
+	sandbox)
+		if [[ ${SANDBOX:-microvm} == privileged ]]; then
+			sudo timeout 120 podman run --rm --privileged --network=none -v "$repo:/src:ro" \
+				"$("$repo/scripts/lib/image-tag" "$repo")" bash /src/tests/sandbox.sh
+		else
+			timeout 120 "$repo/scripts/run" --runtime krun -- bash /src/tests/sandbox.sh
+		fi
+		;;
+	*) echo "unknown suite $1"; return 2 ;;
+	esac
+}
+
+"$repo/scripts/run" true # build the image once, before the suites need it
+declare -A jobs
+for name in "${suites[@]}"; do
+	suite "$name" >"$logs/$name" 2>&1 &
+	jobs[$name]=$!
+done
+failed=0
+for name in "${suites[@]}"; do
+	status=ok
+	wait "${jobs[$name]}" || { status=FAILED; failed=1; }
+	echo "== $name: $status"
+	cat "$logs/$name"
+done
+exit "$failed"

@@ -1,0 +1,3 @@
+repository=https://github.com/google/gvisor
+branch=go
+commit=4f946fd6076e8395a6a70df77f654a6c8c911607

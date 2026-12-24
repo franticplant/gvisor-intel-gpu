@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Static checks: Go format and vet for our files, ShellCheck for the scripts.
+# Needs scripts/assemble.
+#   scripts/lint        check
+#   scripts/lint --fix  reformat Go in place
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+if [[ ${1:-} == --fix ]]; then "$repo/scripts/run" -v "$repo/src:/src/src:z" -- gofmt -w src; fi
+# shellcheck disable=SC2016 # expands in the container
+"$repo/scripts/run" bash -euc '
+	unformatted=$(gofmt -l src)
+	[[ -z $unformatted ]] || { echo "not formatted (scripts/lint --fix):" $unformatted; exit 1; }
+	for f in $(find src -name "*.go"); do grep -q "Apache License" "$f" || { echo "$f: no licence header"; exit 1; }; done
+	shellcheck -x $(find scripts tests -type f)
+	cd /work/gvisor
+	# Memory shared with the driver is addressed by number, which unsafeptr dislikes.
+	go vet -unsafeptr=false ./pkg/sentry/devices/xeproxy/...
+'

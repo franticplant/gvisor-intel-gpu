@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Runs a command in a throwaway build container, without a network.
+#
+#   scripts/run gofmt -l src
+#   scripts/run -w /work/gvisor -- go vet ./pkg/sentry/devices/xeproxy/...
+#
+# The repository is mounted read-only at /src, the assembled gVisor tree
+# (scripts/assemble) at /work/gvisor and the Go caches at /cache. Podman options
+# go before `--`. Only scripts/assemble and building the image use the network.
+# MEMORY limits the container's memory (default 6g). NETWORK is for scripts/assemble.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+options=()
+for arg in "$@"; do
+	if [[ $arg == -- ]]; then
+		while [[ $1 != -- ]]; do options+=("$1"); shift; done
+		shift
+		break
+	fi
+done
+[[ $# -gt 0 ]] || { echo "usage: $0 [PODMAN_OPTION... --] COMMAND..." >&2; exit 2; }
+
+image=$("$repo/scripts/lib/image-tag" "$repo")
+if ! podman image exists "$image"; then
+	echo "building $image (build/Containerfile changed or first run)" >&2
+	podman build -q -t "$image" -f "$repo/build/Containerfile" "$repo/build" >&2
+fi
+mkdir -p "$repo/.work/gvisor" "$repo/.work/cache"
+exec podman run --rm --network="${NETWORK:-none}" --memory="${MEMORY:-6g}" \
+	-v "$repo:/src:ro,z" -v "$repo/.work/gvisor:/work/gvisor:z" -v "$repo/.work/cache:/cache:z" \
+	-e GOMODCACHE=/cache/mod -e GOCACHE=/cache/build -e GOMAXPROCS \
+	"${options[@]}" "$image" "$@"

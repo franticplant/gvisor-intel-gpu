@@ -1,0 +1,448 @@
+diff --git a/pkg/sentry/fsimpl/sys/sys.go b/pkg/sentry/fsimpl/sys/sys.go
+index 2240867..e8832e0 100644
+--- a/pkg/sentry/fsimpl/sys/sys.go
++++ b/pkg/sentry/fsimpl/sys/sys.go
+@@ -33,6 +33,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/log"
+ 	"gvisor.dev/gvisor/pkg/rdma"
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/vfio"
++	"gvisor.dev/gvisor/pkg/sentry/devices/xeproxy/xesysfs"
+ 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
+ 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+ 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+@@ -68,6 +69,8 @@ type InternalData struct {
+ 	// RDMA device topology (/sys/devices/pci..., /sys/class/infiniband*,
+ 	// /sys/class/net, /sys/class/pci_bus, /sys/bus/pci/devices) is constructed.
+ 	RDMASysfs *rdma.Snapshot
++	// XeSysfs, when non-nil, is the host sysfs snapshot of Intel GPUs.
++	XeSysfs *xesysfs.Snapshot
+ 	// TestSysfsPathPrefix is a prefix for the sysfs paths. It is useful for
+ 	// unit testing.
+ 	TestSysfsPathPrefix string
+@@ -141,6 +144,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
+ 		"node": fs.buildNUMATopology(ctx, creds, k.ApplicationCores()),
+ 	}
+ 
++	var devCharSub map[string]kernfs.Inode // /sys/dev/char
+ 	busSub := make(map[string]kernfs.Inode)     // /sys/bus
+ 	pciDevices := make(map[string]kernfs.Inode) // /sys/bus/pci/devices
+ 	pciDrivers := make(map[string]kernfs.Inode) // /sys/bus/pci/drivers
+@@ -220,6 +224,23 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
+ 				pciDrivers[name] = sub
+ 			}
+ 		}
++		if idata.XeSysfs != nil {
++			xe, err := fs.newXeSysfs(ctx, creds, idata.XeSysfs)
++			if err != nil {
++				return nil, nil, err
++			}
++			for name, sub := range xe["devices"] {
++				if _, ok := devicesSub[name]; ok {
++					return nil, nil, fmt.Errorf("two device proxies both populate /sys/devices/%s", name)
++				}
++				devicesSub[name] = sub
++			}
++			for name, sub := range xe["bus/pci/devices"] {
++				pciDevices[name] = sub
++			}
++			classSub["drm"] = fs.newDir(ctx, creds, defaultSysDirMode, xe["class/drm"])
++			devCharSub = xe["dev/char"]
++		}
+ 	}
+ 	busSub["pci"] = fs.newBusPCIDir(ctx, creds, pciDevices, pciDrivers)
+ 	devicesSub["system"] = fs.newDir(ctx, creds, defaultSysDirMode, systemSub)
+@@ -231,7 +252,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
+ 		"class": fs.newDir(ctx, creds, defaultSysDirMode, classSub),
+ 		"dev": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
+ 			"block": fs.newDir(ctx, creds, defaultSysDirMode, nil),
+-			"char":  fs.newDir(ctx, creds, defaultSysDirMode, nil),
++			"char":  fs.newDir(ctx, creds, defaultSysDirMode, devCharSub),
+ 		}),
+ 		"devices":  fs.newDir(ctx, creds, defaultSysDirMode, devicesSub),
+ 		"firmware": fs.newDir(ctx, creds, defaultSysDirMode, nil),
+diff --git a/runsc/boot/filter/config/config.go b/runsc/boot/filter/config/config.go
+index 5a43938..4a0a7f4 100644
+--- a/runsc/boot/filter/config/config.go
++++ b/runsc/boot/filter/config/config.go
+@@ -30,6 +30,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy"
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy"
++	"gvisor.dev/gvisor/pkg/sentry/devices/xeproxy"
+ 	"gvisor.dev/gvisor/pkg/sentry/platform"
+ 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin"
+ )
+@@ -95,6 +96,7 @@ type Options struct {
+ 	NVProxyCaps           nvconf.DriverCaps
+ 	TPUProxy              bool
+ 	RDMAProxy             bool
++	XeProxy               bool
+ 	ControllerFD          uint32
+ 	CgoEnabled            bool
+ 	PluginNetwork         bool
+@@ -140,6 +142,7 @@ func (opt Options) ConfigKey() string {
+ 	fmt.Fprintf(&sb, "NVProxyCaps=%v ", opt.NVProxyCaps)
+ 	fmt.Fprintf(&sb, "TPUProxy=%t ", opt.TPUProxy)
+ 	fmt.Fprintf(&sb, "RDMAProxy=%t ", opt.RDMAProxy)
++	fmt.Fprintf(&sb, "XeProxy=%t ", opt.XeProxy)
+ 	fmt.Fprintf(&sb, "CgoEnabled=%t ", opt.CgoEnabled)
+ 	fmt.Fprintf(&sb, "PluginNetwork=%t ", opt.PluginNetwork)
+ 	fmt.Fprintf(&sb, "VendorSyscalls=%q ", opt.VendorSyscalls.Key())
+@@ -175,6 +178,9 @@ func Warnings(opt Options) []string {
+ 	if opt.RDMAProxy {
+ 		warnings = append(warnings, "RDMA device proxy enabled: syscall filters less restrictive!")
+ 	}
++	if opt.XeProxy {
++		warnings = append(warnings, "Intel GPU device proxy enabled: syscall filters less restrictive!")
++	}
+ 	if opt.CgoEnabled {
+ 		warnings = append(warnings, "CGO enabled: syscall filters less restrictive!")
+ 	}
+@@ -228,7 +234,7 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
+ 	if opt.HostFS != HostFSNone {
+ 		s.Merge(hostFilesystemFilters(opt.HostFS, vars))
+ 	}
+-	if opt.HostFS == HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy) {
++	if opt.HostFS == HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy || opt.XeProxy) {
+ 		s.Merge(devGoferFilters())
+ 	}
+ 	if !opt.HostNetwork {
+@@ -243,6 +249,9 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
+ 	if opt.RDMAProxy {
+ 		s.Merge(rdmaproxy.Filters())
+ 	}
++	if opt.XeProxy {
++		s.Merge(xeproxy.Filters())
++	}
+ 	if opt.CgoEnabled {
+ 		s.Merge(cgoFilters())
+ 	}
+diff --git a/runsc/boot/filter/config/config_precompiled.go b/runsc/boot/filter/config/config_precompiled.go
+index 9c8619b..0a4632c 100644
+--- a/runsc/boot/filter/config/config_precompiled.go
++++ b/runsc/boot/filter/config/config_precompiled.go
+@@ -139,6 +139,15 @@ func optionsToPrecompile() ([]Options, error) {
+ 			return []Options{rdmaProxyYes, rdmaProxyNo}, nil
+ 		},
+ 
++		// Expand XeProxy vs not.
++		func(opt Options) ([]Options, error) {
++			xeProxyYes := opt
++			xeProxyYes.XeProxy = true
++			xeProxyNo := opt
++			xeProxyNo.XeProxy = false
++			return []Options{xeProxyYes, xeProxyNo}, nil
++		},
++
+ 		// Expand the sets of vendor syscalls that may be available.
+ 		func(opt Options) ([]Options, error) {
+ 			noVendorSyscalls := opt
+@@ -155,7 +164,7 @@ func optionsToPrecompile() ([]Options, error) {
+ 		// A device proxy opens host device files for writing on a directory
+ 		// FD. Of the directfs levels, only HostFSReadWrite allows that.
+ 		func(opt Options) ([]Options, error) {
+-			if opt.HostFS != HostFSNone && opt.HostFS != HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy) {
++			if opt.HostFS != HostFSNone && opt.HostFS != HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy || opt.XeProxy) {
+ 				return nil, nil
+ 			}
+ 			return []Options{opt}, nil
+diff --git a/runsc/boot/loader.go b/runsc/boot/loader.go
+index bfc9908..2fb8725 100644
+--- a/runsc/boot/loader.go
++++ b/runsc/boot/loader.go
+@@ -51,6 +51,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy/cxproxy"
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy/efaproxy"
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy/genericproxy"
++	"gvisor.dev/gvisor/pkg/sentry/devices/xeproxy/xesysfs"
+ 	"gvisor.dev/gvisor/pkg/sentry/fdimport"
+ 	cgroup2fs "gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs"
+ 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
+@@ -259,6 +260,9 @@ type Loader struct {
+ 	// nil when disabled.
+ 	rdmaSysfs *rdma.Snapshot
+ 
++	// xeSysfs is the host sysfs snapshot of Intel GPUs, or nil when disabled.
++	xeSysfs *xesysfs.Snapshot
++
+ 	// cpuQuota and cpuPeriod are the raw host CFS settings that should be
+ 	// exposed through sandbox cgroupfs.
+ 	cpuQuota  int64
+@@ -551,6 +555,9 @@ type Args struct {
+ 	// RDMASysfs is the host sysfs snapshot for RDMA device topology, or
+ 	// nil when disabled.
+ 	RDMASysfs *rdma.Snapshot
++
++	// XeSysfs is the host sysfs snapshot of Intel GPUs, or nil when disabled.
++	XeSysfs *xesysfs.Snapshot
+ 	// PodInitConfigFD is the file descriptor to a file passed in the
+ 	//	--pod-init-config flag
+ 	PodInitConfigFD int
+@@ -726,6 +733,7 @@ func New(args Args) (*Loader, error) {
+ 		startupTimer:          args.StartupTimer,
+ 		productName:           args.ProductName,
+ 		rdmaSysfs:             args.RDMASysfs,
++		xeSysfs:               args.XeSysfs,
+ 		cpuQuota:              args.CPUQuota,
+ 		cpuPeriod:             args.CPUPeriod,
+ 		hostTHP:               args.HostTHP,
+@@ -1382,7 +1390,8 @@ func (l *Loader) hostFSAccess(minAccess filter.HostFSAccess, containers []*conta
+ 		// HostFSReadWrite when a device proxy is enabled.
+ 		hasDeviceProxy := specutils.NVProxyEnabled(l.root.spec, l.root.conf) ||
+ 			specutils.TPUProxyEnabled(l.root.spec, l.root.conf) ||
+-			specutils.RDMAEnabled(l.root.spec, l.root.conf)
++			specutils.RDMAEnabled(l.root.spec, l.root.conf) ||
++			specutils.XeProxyEnabled(l.root.spec, l.root.conf)
+ 		if hasDeviceProxy {
+ 			return filter.HostFSReadWrite
+ 		}
+@@ -1565,6 +1574,7 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
+ 			NVProxyCaps:           nvproxyCaps,
+ 			TPUProxy:              specutils.TPUProxyEnabled(l.root.spec, l.root.conf),
+ 			RDMAProxy:             specutils.RDMAEnabled(l.root.spec, l.root.conf),
++			XeProxy:               specutils.XeProxyEnabled(l.root.spec, l.root.conf),
+ 			ControllerFD:          uint32(l.ctrl.srv.FD()),
+ 			CgoEnabled:            config.CgoEnabled,
+ 			PluginNetwork:         l.root.conf.Network == config.NetworkPlugin,
+diff --git a/runsc/boot/vfs.go b/runsc/boot/vfs.go
+index 7894d41..ac55e16 100644
+--- a/runsc/boot/vfs.go
++++ b/runsc/boot/vfs.go
+@@ -41,6 +41,8 @@ import (
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy"
++	"gvisor.dev/gvisor/pkg/sentry/devices/xeproxy"
++	"gvisor.dev/gvisor/pkg/sentry/devices/xeproxy/xesysfs"
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy"
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/vfio"
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/ttydev"
+@@ -180,6 +182,14 @@ func registerFilesystems(k *kernel.Kernel, info *containerInfo, rdmaSnapshot *rd
+ 		return err
+ 	}
+ 
++	if specutils.XeProxyEnabled(info.spec, info.conf) {
++		for _, minor := range specutils.XeMinors(info.spec) {
++			if err := xeproxy.Register(vfsObj, minor); err != nil {
++				return fmt.Errorf("registering xeproxy: %w", err)
++			}
++		}
++	}
++
+ 	return nil
+ }
+ 
+@@ -1131,7 +1141,7 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec,
+ 	if err := c.checkHostFSAccess(need, "mount", submount.mount.Destination); err != nil {
+ 		return nil, err
+ 	}
+-	fsName, opts, err := getMountNameAndOptions(spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
++	fsName, opts, err := getMountNameAndOptions(spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs, c.l.xeSysfs)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("mountOptions failed: %w", err)
+ 	}
+@@ -1197,7 +1207,7 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec,
+ 
+ // getMountNameAndOptions retrieves the fsName, opts, and useOverlay values
+ // used for mounts.
+-func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo, productName, containerName, containerID string, fsr *fsRestore, rdmaSysfs *rdma.Snapshot) (string, *vfs.MountOptions, error) {
++func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo, productName, containerName, containerID string, fsr *fsRestore, rdmaSysfs *rdma.Snapshot, xeSysfs *xesysfs.Snapshot) (string, *vfs.MountOptions, error) {
+ 	fsName := m.mount.Type
+ 	var (
+ 		mopts        = m.mount.Options
+@@ -1228,6 +1238,7 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
+ 		sysData := &sys.InternalData{
+ 			EnableTPUProxyPaths: specutils.TPUProxyEnabled(spec, conf),
+ 			RDMASysfs:           rdmaSysfs,
++			XeSysfs:             xeSysfs,
+ 		}
+ 		if len(productName) > 0 {
+ 			sysData.ProductName = productName
+@@ -1803,7 +1814,7 @@ func (c *containerMounter) mountSharedMaster(ctx context.Context, spec *specs.Sp
+ 	// Mount the master using the options from the hint (mount annotations).
+ 	origOpts := mntInfo.mount.Options
+ 	mntInfo.mount.Options = mntInfo.hint.Mount.Options
+-	fsName, opts, err := getMountNameAndOptions(spec, conf, mntInfo, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
++	fsName, opts, err := getMountNameAndOptions(spec, conf, mntInfo, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs, c.l.xeSysfs)
+ 	mntInfo.mount.Options = origOpts
+ 	if err != nil {
+ 		return nil, err
+diff --git a/runsc/cmd/sandboxsetup/gofer_mount.go b/runsc/cmd/sandboxsetup/gofer_mount.go
+index c8434a7..c67106f 100644
+--- a/runsc/cmd/sandboxsetup/gofer_mount.go
++++ b/runsc/cmd/sandboxsetup/gofer_mount.go
+@@ -599,14 +599,15 @@ func ShouldExposeRDMADevice(path string) bool {
+ // ShouldExposeDevice returns true if an enabled device proxy uses the device
+ // at path. These devices are mounted in the gofer's /dev directory.
+ // A path that is not clean is never exposed.
+-func ShouldExposeDevice(path string, nvproxy, tpuproxy, rdmaproxy bool) bool {
++func ShouldExposeDevice(path string, nvproxy, tpuproxy, rdmaproxy, xeproxy bool) bool {
+ 	if filepath.Clean(path) != path {
+ 		log.Warningf("Not exposing device %q: its path is not clean", path)
+ 		return false
+ 	}
+ 	return (nvproxy && ShouldExposeNvidiaDevice(path)) ||
+ 		(tpuproxy && ShouldExposeTpuDevice(path)) ||
+-		(rdmaproxy && ShouldExposeRDMADevice(path))
++		(rdmaproxy && ShouldExposeRDMADevice(path)) ||
++		(xeproxy && strings.HasPrefix(path, specutils.XeDevicePrefix))
+ }
+ 
+ // SetupDev mounts devices from the OCI spec into the gofer's /dev directory.
+@@ -621,8 +622,9 @@ func SetupDev(spec *specs.Spec, conf *config.Config, root, procPath string) erro
+ 	nvproxyEnabled := specutils.NVProxyEnabled(spec, conf)
+ 	tpuproxyEnabled := specutils.TPUProxyEnabled(spec, conf)
+ 	rdmaproxyEnabled := specutils.RDMAEnabled(spec, conf)
++	xeproxyEnabled := specutils.XeProxyEnabled(spec, conf)
+ 	for _, dev := range spec.Linux.Devices {
+-		if !ShouldExposeDevice(dev.Path, nvproxyEnabled, tpuproxyEnabled, rdmaproxyEnabled) {
++		if !ShouldExposeDevice(dev.Path, nvproxyEnabled, tpuproxyEnabled, rdmaproxyEnabled, xeproxyEnabled) {
+ 			continue
+ 		}
+ 		// The rootfs may contain symlinks at dev.Path; resolve them within
+diff --git a/runsc/cmd/sentry/sentrycmd/boot.go b/runsc/cmd/sentry/sentrycmd/boot.go
+index ae13642..e223a9d 100644
+--- a/runsc/cmd/sentry/sentrycmd/boot.go
++++ b/runsc/cmd/sentry/sentrycmd/boot.go
+@@ -47,6 +47,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/sentry/platform/platformdesc"
+ 	"gvisor.dev/gvisor/pkg/sentry/syscalls/linux"
+ 	"gvisor.dev/gvisor/pkg/tcpip/nftables"
++	"gvisor.dev/gvisor/pkg/sentry/devices/xeproxy/xesysfs"
+ 	"gvisor.dev/gvisor/runsc/boot"
+ 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+ 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
+@@ -709,6 +710,14 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
+ 		timer.Reached("RDMA snapshot loaded")
+ 	}
+ 
++	var xeSnap *xesysfs.Snapshot
++	if specutils.XeProxyEnabled(spec, conf) {
++		var err error
++		if xeSnap, err = xesysfs.Load(xesysfs.Path); err != nil {
++			util.Fatalf("loading Intel GPU sysfs snapshot: %v", err)
++		}
++	}
++
+ 	// Create the loader.
+ 	bootArgs := boot.Args{
+ 		ID:                  f.Arg(0),
+@@ -732,6 +741,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
+ 		TotalMem:            b.totalMem,
+ 		UserLogFD:           b.userLogFD,
+ 		RDMASysfs:           rdmaSnap,
++		XeSysfs:             xeSnap,
+ 		ProductName:         b.productName,
+ 		PodInitConfigFD:     b.podInitConfigFD,
+ 		SinkFDs:             b.sinkFDs.GetArray(),
+diff --git a/runsc/cmd/sentry/sentrycmd/chroot.go b/runsc/cmd/sentry/sentrycmd/chroot.go
+index d88821d..d91827e 100644
+--- a/runsc/cmd/sentry/sentrycmd/chroot.go
++++ b/runsc/cmd/sentry/sentrycmd/chroot.go
+@@ -27,6 +27,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/log"
+ 	"gvisor.dev/gvisor/pkg/rdma"
+ 	"gvisor.dev/gvisor/pkg/timing"
++	"gvisor.dev/gvisor/pkg/sentry/devices/xeproxy/xesysfs"
+ 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
+ 	"gvisor.dev/gvisor/runsc/cmd/util"
+ 	"gvisor.dev/gvisor/runsc/config"
+@@ -187,6 +188,16 @@ func setUpChroot(spec *specs.Spec, conf *config.Config, timer *timing.Timer) err
+ 		return fmt.Errorf("error configuring chroot for RDMA sysfs: %w", err)
+ 	}
+ 
++	if specutils.XeProxyEnabled(spec, conf) {
++		snap, err := xesysfs.Collect("/sys", specutils.XeMinors(spec))
++		if err != nil {
++			return fmt.Errorf("collecting Intel GPU sysfs snapshot: %w", err)
++		}
++		if err := snap.Save(filepath.Join(chroot, xesysfs.Path)); err != nil {
++			return fmt.Errorf("saving Intel GPU sysfs snapshot: %w", err)
++		}
++	}
++
+ 	if err := specutils.SafeMount("", chroot, "",
+ 		unix.MS_REMOUNT|unix.MS_BIND|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC,
+ 		"", "/proc"); err != nil {
+diff --git a/runsc/config/config.go b/runsc/config/config.go
+index 4239fb4..e78e3ca 100644
+--- a/runsc/config/config.go
++++ b/runsc/config/config.go
+@@ -449,6 +449,10 @@ type Config struct {
+ 	// still in development.
+ 	RDMAProxy bool `flag:"rdmaproxy"`
+ 
++	// XeProxy enables Intel GPUs that use the xe driver, for containers with
++	// /dev/dri/renderD* devices.
++	XeProxy bool `flag:"xeproxy"`
++
+ 	// TestOnlyAllowRunAsCurrentUserWithoutChroot should only be used in
+ 	// tests. It allows runsc to start the sandbox process as the current
+ 	// user, and without chrooting the sandbox process. This can be
+diff --git a/runsc/config/flags.go b/runsc/config/flags.go
+index ce73eaa..a115c79 100644
+--- a/runsc/config/flags.go
++++ b/runsc/config/flags.go
+@@ -211,6 +211,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
+ 	flagSet.Bool("nvproxy-allow-unsupported-driver", false, "allow nvproxy to be initialized with an unsupported driver version.")
+ 	flagSet.String("nvproxy-allowed-driver-capabilities", "utility,compute", "Comma separated list of NVIDIA driver capabilities that are allowed to be requested by the container. If 'all' is specified here, it is resolved to all driver capabilities supported in nvproxy. If 'all' is requested by the container, it is resolved to this list.")
+ 	flagSet.Bool("rdmaproxy", false, "WIP: enable RDMA support for containers with /dev/infiniband/uverbs* devices.")
++	flagSet.Bool("xeproxy", false, "EXPERIMENTAL: enable support for Intel GPUs (xe driver) in containers with /dev/dri/renderD* devices.")
+ 	flagSet.Bool("tpuproxy", false, "LEGACY: enable support for TPU devices. TPU support gets automatically enabled if TPU devices are present in the OCI spec.")
+ 
+ 	// Test flags, not to be used outside tests, ever.
+diff --git a/runsc/container/container.go b/runsc/container/container.go
+index f060c72..f5d95b1 100644
+--- a/runsc/container/container.go
++++ b/runsc/container/container.go
+@@ -1747,7 +1747,7 @@ func (c *Container) waitForStopped() error {
+ // shouldCreateDeviceGofer indicates whether a device gofer connection should
+ // be created.
+ func shouldCreateDeviceGofer(spec *specs.Spec, conf *config.Config) bool {
+-	return specutils.GPUFunctionalityRequested(spec, conf) || specutils.TPUFunctionalityRequested(spec, conf) || specutils.RDMAEnabled(spec, conf)
++	return specutils.GPUFunctionalityRequested(spec, conf) || specutils.TPUFunctionalityRequested(spec, conf) || specutils.RDMAEnabled(spec, conf) || specutils.XeProxyEnabled(spec, conf)
+ }
+ 
+ // shouldSpawnGofer indicates whether the gofer process should be spawned.
+diff --git a/runsc/container/devices.go b/runsc/container/devices.go
+index dd4a7fe..10a529d 100644
+--- a/runsc/container/devices.go
++++ b/runsc/container/devices.go
+@@ -136,7 +136,7 @@ type specDeviceFilter struct {
+ 
+ 	// nvproxy, tpuproxy and rdmaproxy are true if the device proxy is
+ 	// enabled.
+-	nvproxy, tpuproxy, rdmaproxy bool
++	nvproxy, tpuproxy, rdmaproxy, xeproxy bool
+ 
+ 	// devGofer is true if the container has a dev gofer.
+ 	// A spec with no root filesystem starts no gofer.
+@@ -150,6 +150,7 @@ func newSpecDeviceFilter(conf *config.Config, spec *specs.Spec) specDeviceFilter
+ 		nvproxy:     specutils.NVProxyEnabled(spec, conf),
+ 		tpuproxy:    specutils.TPUProxyEnabled(spec, conf),
+ 		rdmaproxy:   specutils.RDMAEnabled(spec, conf),
++		xeproxy:     specutils.XeProxyEnabled(spec, conf),
+ 		devGofer:    spec.Root != nil && shouldCreateDeviceGofer(spec, conf),
+ 	}
+ }
+@@ -164,7 +165,7 @@ func (f *specDeviceFilter) needsHostAccess(dev *specs.LinuxDevice) bool {
+ 		return true
+ 	}
+ 	// Device proxies use the devices that the gofer mounts for the dev gofer.
+-	return f.devGofer && sandboxsetup.ShouldExposeDevice(dev.Path, f.nvproxy, f.tpuproxy, f.rdmaproxy)
++	return f.devGofer && sandboxsetup.ShouldExposeDevice(dev.Path, f.nvproxy, f.tpuproxy, f.rdmaproxy, f.xeproxy)
+ }
+ 
+ // errNotDevice is wrapped by errors for paths that are not devices.
+diff --git a/runsc/specutils/specutils.go b/runsc/specutils/specutils.go
+index c0254ae..8839bc0 100644
+--- a/runsc/specutils/specutils.go
++++ b/runsc/specutils/specutils.go
+@@ -333,6 +333,7 @@ func ReadSpecFromFile(bundleDir string, specFile *os.File, opts SpecOpts) (*spec
+ }
+ 
+ func fixSpec(spec *specs.Spec, bundleDir string, conf *config.Config) error {
++	xeMountsToDevices(spec, conf)
+ 	// Turn any relative paths in the spec to absolute by prepending the bundleDir.
+ 	if spec.Root != nil {
+ 		spec.Root.Path = absPath(bundleDir, spec.Root.Path)

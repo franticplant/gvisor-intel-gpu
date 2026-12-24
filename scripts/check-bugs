@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Tests the tests: puts each bug that was once found in the proxy back, one at a
+# time, and expects the test written for it to fail. Needs scripts/assemble.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck disable=SC2016 # expands in the container
+"$repo/scripts/run" -w /work/gvisor -- bash -euc '
+	package=pkg/sentry/devices/xeproxy
+	bug() { # NAME TEST FILE PERL-EXPRESSION
+		local dir=/tmp/$1 source=$PWD/$package/$3
+		mkdir "$dir"
+		perl -0pe "$4" "$source" >"$dir/$3"
+		! cmp -s "$source" "$dir/$3" || { echo "$1: the code to break was not found"; return 1; }
+		echo "{\"Replace\": {\"$source\": \"$dir/$3\"}}" >"$dir/overlay"
+		if go test -overlay "$dir/overlay" -run "^$2\$" "./$package" >"$dir/log" 2>&1; then
+			echo "$1: NOT NOTICED by $2"; return 1
+		fi
+		grep -q -- "--- FAIL: $2" "$dir/log" || { cat "$dir/log"; return 1; }
+		echo "$1: caught by $2"
+	}
+	bug record-after-unlock TestRacingCommands xeproxy.go \
+		"s/(c\.fd\.objMu\.Lock\(\)\n)(\tn, err := hostIoctl\(c\.fd\.hostFD, cmdRW\[xeGemCreate\].*\n)/\$2\t\$1/"
+	bug free-before-gpu-lets-go TestReleaseOrder xeproxy.go \
+		"s/_, err := (hostIoctl\(fd\.hostFD, cmdW\[xeIDPad\]\(nrXeVMDestroy\), &xeIDPad\{ID: vm\}\))/var err error; for _, p := range us { p.p.release() }; \$1/"
+	bug reuse-after-failed-destroy TestReleaseWhenDestroyFails xeproxy.go \
+		"s/if err != nil \{\n\t*p\.abandon\(\)/if err != nil {\n p.release()/"
+	bug reuse-after-failed-bind TestFailedBind xeproxy.go \
+		"s/p\.abandon\(\) \/\/ in case/p.release() \/\/ in case/"
+	bug pointer-as-queue-property TestQueueProperties xeproxy.go \
+		"s/\(e\[0\]\.Property != queuePriority && e\[0\]\.Property != queueTimeslice\)/false/"
+	bug size-beyond-mapping TestSizeChangeWhileMapped memory.go \
+		"s/if fr\.End-off > b\.mapped/if false/"
+	bug references-miscounted TestStrayReference memory.go \
+		"s/ \|\| f\.keep \{/ {/"
+'

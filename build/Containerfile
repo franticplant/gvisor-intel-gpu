@@ -1,0 +1,11 @@
+# The one environment for building, linting and testing (scripts/run). A laptop
+# and CI use the same image definition. Pinned by digest; the Go version must be
+# at least the one in gVisor's go.mod. The image tag hashes this file
+# (scripts/lib/image-tag), so editing it builds a new image.
+FROM docker.io/library/golang:1.27.4-trixie@sha256:e65b9442d27a8cbb2fde9128832d75154664528d8ab6b5b6e951800d613cc12a
+
+RUN apt-get update -q \
+ && apt-get install -yq --no-install-recommends shellcheck \
+ && rm -rf /var/lib/apt/lists/*
+ENV GOTOOLCHAIN=local GOFLAGS=-mod=mod
+WORKDIR /src
